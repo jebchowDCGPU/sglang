@@ -961,6 +961,11 @@ class BailingMoEGate(nn.Module):
             # gate dtype. Cold-cache (rotating weights) it beats the library
             # path up to M=8 — by ~2.6-3x at the bs=1 verify shape (M=4) —
             # and ties it at M=1; see router_gate_matvec for the numbers.
+            if torch.version.hip is not None:
+                from sglang.kernels.ops.gemm.ling_router_gfx950 import try_ling_router_fp32
+                _lo = try_ling_router_fp32(hidden_states, self.weight)
+                if _lo is not None:
+                    return _lo
             return router_gate_matvec(hidden_states, self.weight)
         logits = F.linear(hidden_states.to(self.weight.dtype), self.weight, None)
         return logits

@@ -495,6 +495,13 @@ class KimiDeltaAttention(nn.Module):
             and not method.block_fp8_as_mxfp8
         ):
             return None
+        if torch.version.hip is not None:
+            from sglang.kernels.ops.gemm.ling_k1a_gfx950 import try_ling_k1a_qkvfg_b
+            _k1a = try_ling_k1a_qkvfg_b(
+                hidden_states, proj.weight, proj.weight_scale_inv, self.b_proj.weight
+            )
+            if _k1a is not None:
+                return _k1a
         return fp8_block_gemv_with_side(
             hidden_states,
             proj.weight,
