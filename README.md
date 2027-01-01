@@ -1,122 +1,65 @@
-# SGLang: Fast inference for LLMs and multimodal models
+# Ling-3.3-flash on AMD Instinct MI355X
 
-<p align="center" id="sglangtop">
-<img src="https://raw.githubusercontent.com/sgl-project/sglang/main/assets/logo.png" alt="SGLang" width="400">
-</p>
+This SGLang fork runs [Ling-3.3-flash](https://huggingface.co/inclusionAI/Ling-3.3-flash) with its original block-scaled FP8 weights and the [BF16 DSpark draft](https://huggingface.co/inclusionAI/Ling-3.3-flash-dspark). On four MI355X GPUs, single-client decode averaged **241–246 tokens/s** across uncached 1K, 8K and 32K travel prompts. At 1K input, throughput including prefill reached **233.25 output tokens/s**.
 
-<p align="center">
-  <a href="https://pypi.org/project/sglang/"><img src="https://img.shields.io/pypi/v/sglang?style=flat&amp;label=PyPI&amp;labelColor=555555&amp;color=orange" alt="PyPI version"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache%202.0-green?style=flat&amp;labelColor=555555" alt="License: Apache 2.0"></a>
-  <a href="https://pypistats.org/packages/sglang"><img src="https://img.shields.io/pypi/dm/sglang?style=flat&amp;label=Downloads&amp;labelColor=555555&amp;color=blue" alt="PyPI downloads per month"></a>
-</p>
+[Run the server](#run-the-server) · [Benchmark scripts and measurements](benchmark/ling33_gfx950) · [Upstream SGLang](https://github.com/sgl-project/sglang) · [License](LICENSE)
 
-<p align="center">
-  <a href="https://docs.sglang.io/">Docs</a> |
-  <a href="https://cookbook.sglang.io/">Cookbook</a> |
-  <a href="https://www.sglang.io/">Website</a> |
-  <a href="https://lmsys.org/blog/">Blog</a> |
-  <a href="https://slack.sglang.io/">Slack</a>
-</p>
+## Streaming benchmark
 
-SGLang is an open-source inference framework for large language, vision-language, and diffusion models, optimized for agentic workloads, large-scale serving, and RL rollouts. [SGLang Diffusion](https://docs.sglang.io/docs/sglang-diffusion) is its built-in engine for image, video, audio, and action generation, included in this repository and the `sglang` Python package.
+The target used TP4, EP2, BF16 KV, 8,192-token prefill chunks, a four-request limit and a 1,048,576-token context limit. Vision was enabled. DSpark proposed five tokens per step with a six-token verification window.
 
-👋 Get started below, or meet the community at [SGLang Events](https://www.sglang.io/events), including meetups, developer meetings, workshops, and office hours.
+| Input tokens | Clients | Output tokens/s, aggregate | TTFT (ms) | TPOT (ms) | Decode tokens/s per client¹ |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,024 | 1 | **233.25** | 115.70 | 4.068 | **245.80** |
+| 8,192 | 1 | **205.49** | 374.06 | 4.143 | **241.40** |
+| 32,768 | 1 | **144.01** | 1,468.69 | 4.081 | **245.01** |
+| 1,024 | 4 | 574.10 | 258.48 | 6.124 | 163.30 |
+| 8,192 | 4 | 442.51 | 1,009.37 | 6.869 | 145.58 |
+| 32,768 | 4 | 225.11 | 3,745.21 | 10.163 | 98.40 |
 
-> **[SGLang Summit 2026: Meet the builders of open AI](https://www.sglang.io/summit)**<br>
-> **Our flagship annual gathering · November 12–13 · San Francisco**
->
-> Go deep on inference, training, and AI hardware through technical talks, live demos, and hands-on workshops. Bring your deployment challenges and meet the engineers and researchers building the stack.
+¹ Aggregate throughput counts all generated tokens over client wall time, including prefill. TTFT measures time to first token. TPOT measures the remaining time divided by 511. The last column is 1,000 divided by unrounded TPOT in milliseconds. At four clients the harness averages TPOT within each burst before taking the geometric mean.
 
-## Get Started
+The [client](benchmark/ling33_gfx950/bench_ling33.py) adapts the [SGLang cookbook](docs/cookbook/autoregressive/InclusionAI/Ling-3.3-flash.mdx) to the local endpoint and supported concurrency. Each shape starts with a 48-token warmup. Four timed rounds use seeded travel prompts, greedy decoding, EOS ignored and 512 output tokens per request. Each round runs three serial requests at one client or one simultaneous burst at four clients. All 48 timed batches reported zero cached input tokens. See the [trial log](benchmark/ling33_gfx950/cookbook.txt).
 
-Pull the Docker image, which includes SGLang and its dependencies:
+### Four-GPU FP8 reference
 
-```bash
-docker pull lmsysorg/sglang:latest
-```
+| Input, one client | MI355X decode | GB300 decode | MI355X including prefill | GB300 including prefill |
+| ---: | ---: | ---: | ---: | ---: |
+| 1K | 245.80 | 219.25 | 233.25 | 201.70 |
+| 8K | 241.40 | 229.62 | 205.49 | 204.40 |
+| 32K | 245.01 | 220.75 | 144.01 | 151.60 |
 
-Alternatively, install SGLang in an activated Python environment with uv:
+All rates are output tokens/s. The GB300 values come from the [published SGLang results](docs/cookbook/autoregressive/InclusionAI/Ling-3.3-flash.mdx) and [TPOT data](docs/src/snippets/configs/inclusionAI/ling-3.3-flash-benchmarks.jsx). That deployment used a four-token draft block, five verification tokens and a 32-request limit. The settings differ, so the comparison covers both hardware and serving configuration. At 32K the MI355X run took 1,469 ms to produce the first token versus 1,061 ms on GB300, which outweighed the faster subsequent decode.
 
-```bash
-uv pip install --prerelease=allow sglang
-```
+### Short synthetic requests
 
-This takes PyTorch's CUDA 13.2 build from PyPI, while SGLang is built and tested with CUDA 13.4. See the [install guide](https://docs.sglang.io/docs/get-started/install#method-1-with-pip-or-uv) for the command that installs the tested build.
+The [second harness](benchmark/ling33_gfx950/benchmark_live.py) issued eight serial operations-log prompts with 329 input tokens, 320 cached tokens and 128 output tokens each. Mean per-request decode was **305.70 tokens/s**, median **286.89**, and the fastest request **413.65**. Pooling the 1,016 tokens after first tokens over total decode time gives **297.88 tokens/s**. Including prefill and client overhead gives **241.66 tokens/s**. The four-client run reached **465.07 aggregate output tokens/s**. [Per-request timings](benchmark/ling33_gfx950/synthetic.json) include cache and verification counts.
 
-Next, launch your model:
+## Run the server
 
-- [Quickstart](https://docs.sglang.io/docs/get-started/quickstart): Run your first model and send a request.
-- [Cookbook](https://cookbook.sglang.io/): Choose your model and hardware to get a ready-to-run launch command.
-
-## Supported Hardware
-
-SGLang supports a wide range of GPUs, TPUs, NPUs, CPUs, and Apple Silicon platforms.
-
-| Platform | Representative hardware |
-| --- | --- |
-| [NVIDIA](https://docs.sglang.io/docs/hardware-platforms/nvidia-gpus) | B200/B300/GB200/GB300; H100/H200/H800/H20; A100; RTX 30/40/50 series, RTX 6000 Ada / PRO 6000; DGX Spark, Jetson Orin |
-| [AMD](https://docs.sglang.io/docs/hardware-platforms/amd_gpu) | Instinct MI300X, MI325X, MI350X, MI355X |
-| [Google TPU](https://docs.sglang.io/docs/hardware-platforms/tpu) | v6e, v7; [SGLang-TorchTPU](https://github.com/sgl-project/sglang-torchtpu) / [SGL-JAX](https://github.com/sgl-project/sglang-jax) |
-| Intel ([GPU](https://docs.sglang.io/docs/hardware-platforms/xpu) / [CPU](https://docs.sglang.io/docs/hardware-platforms/cpu_server)) | Arc / Arc Pro B-Series GPUs, Xeon CPUs |
-| [Apple Silicon](https://docs.sglang.io/docs/hardware-platforms/apple_metal) | Macs via Metal / MLX |
-| [Huawei Ascend](https://docs.sglang.io/docs/hardware-platforms/ascend-npus/getting-started/installation) | A2, A3, 950PR/DT NPUs |
-| [Moore Threads](https://docs.sglang.io/docs/hardware-platforms/mthreads_gpu) | MTT S5000 GPUs |
-
-Integrations in progress: AWS Trainium, [Alibaba T-Head PPU](https://github.com/sgl-project/sglang/issues/37519), [Cambricon MLU](https://github.com/sgl-project/sglang/pull/26898), Qualcomm QAIC, MetaX, Hygon HCU/DCU, Iluvatar CoreX, and more.
-
-SGLang-TorchTPU brings the SGLang serving engine to Google TPUs through PyTorch, torch_tpu, and Pallas kernels. It supports LLM and vision-language serving on TPU7x (Ironwood), including tensor and expert parallelism across hosts. SGL-JAX provides the JAX-based TPU serving path.
-
-See the [Cookbook](https://cookbook.sglang.io/) and platform guides for model compatibility and setup.
-
-## SGL Ecosystem
-
-| Area | Projects | Purpose |
-| --- | --- | --- |
-| Diffusion | [SGLang Diffusion](https://docs.sglang.io/docs/sglang-diffusion/installation) | Built into SGLang for image, video, audio, and action generation. |
-| Audio | [SGLang Omni](https://github.com/sgl-project/sglang-omni) | Audio model serving for text-to-speech (TTS) and automatic speech recognition (ASR). |
-| Speculative Decoding | [SpecForge](https://github.com/sgl-project/SpecForge) | Train draft models for speculative decoding and deploy them with SGLang. |
-| RL and Post-Training | [Miles](https://github.com/radixark/miles), [slime](https://github.com/THUDM/slime), [AReaL](https://github.com/inclusionAI/AReaL), [Tunix](https://github.com/google/tunix), [verl](https://github.com/volcengine/verl) | Training frameworks that integrate SGLang for rollout generation. |
-| Deployment and Orchestration | [RBG](https://github.com/sgl-project/rbg), [llm-d](https://llm-d.ai/docs/dev/operations/disaggregation/sglang), [Ray Serve](https://docs.ray.io/en/latest/serve/llm/user-guides/sglang.html), [NVIDIA Dynamo](https://docs.nvidia.com/dynamo/backends/sg-lang/reference-guide) | Deploy and scale SGLang inference services with routing, load balancing, and cluster orchestration. |
-| Education | [Mini-SGLang](https://github.com/sgl-project/mini-sglang), [zero-to-sglang](https://github.com/datawhalechina/zero-to-sglang), [DeepLearning.AI course](https://www.deeplearning.ai/short-courses/efficient-inference-with-sglang-text-and-image-generation/) | Learn inference engine design and efficient text and image generation through code and hands-on courses. |
-
-## Development and Contributing
-
-Contributions are welcome, from bug fixes and documentation to model support and performance improvements.
-
-### Development setup
-
-Start from the `lmsysorg/sglang-nightly:dev` Docker image, which provides development tools and most dependencies. Clone or mount your SGLang checkout inside the container, then install it in editable mode from the repository root so tests use your local Python changes:
+Use a Linux ROCm host with four accessible MI355X GPUs, Docker, and local checkpoint directories named `Ling-3.3-flash` and `Ling-3.3-flash-dspark`. The loader trusts model code. Use trusted snapshots. The measured revisions were [074dfae](https://huggingface.co/inclusionAI/Ling-3.3-flash/tree/074dfaeb977591ddd9a86e813f3426e76ac070cc) and [7516999](https://huggingface.co/inclusionAI/Ling-3.3-flash-dspark/tree/75169994ab632375fed7c84011b090390ab04abc).
 
 ```bash
-pip install -e "python"
+git clone --single-branch --branch ling33-gfx950 https://github.com/jebchowDCGPU/sglang.git
+cd sglang
+MODELS=/absolute/path/to/models GPUS=0,1,2,3 NAME=ling33 bash benchmark/ling33_gfx950/launch.sh
+docker logs -f ling33
 ```
 
-In an activated virtual environment, you can use `uv pip install --prerelease=allow -e "python"` instead. See the [development guide](https://docs.sglang.io/docs/developer_guide/development_guide_using_docker) for container setup and testing.
+The [launcher](benchmark/ling33_gfx950/launch.sh) mounts this branch's Python source over the ROCm image environment and serves on `127.0.0.1:30001`. It uses `lmsysorg/sglang-rocm:v1.0.0-rocm10-mi35x-20261214` by default. Model loading is offline. Wait for the server to become healthy, then run the following on an idle instance. The streaming benchmark flushes the prefix cache. For the warm synthetic workload, run the same prompts twice and check the cached token counts.
 
-### Contribute
+```bash
+curl -fsS http://127.0.0.1:30001/health
+docker exec ling33 python /opt/ling/bench/bench_ling33.py
+docker exec ling33 python /opt/ling/bench/benchmark_live.py --out /tmp/cold.json
+docker exec ling33 python /opt/ling/bench/benchmark_live.py --out /tmp/warm.json
+docker cp ling33:/tmp/warm.json ./warm.json
+```
 
-1. Fork the repository and create a branch for your changes. For larger changes, discuss your proposal in a [GitHub issue](https://github.com/sgl-project/sglang/issues) or on [Slack](https://slack.sglang.io/).
-2. Make your changes, run the relevant tests, and add regression coverage for fixes or new behavior. Run `pre-commit run --all-files` before submitting.
-3. Open a pull request describing the change and how you tested it. Include benchmarks or accuracy evaluations when relevant.
+## Implementation and validation
 
-See the [contributor guide](https://docs.sglang.io/docs/developer_guide/contribution_guide) for formatting, testing, and pull request instructions. Documentation contributors can start with the [docs guide](docs/README.md).
+Based on [SGLang 2e17320](https://github.com/sgl-project/sglang/commit/2e17320e18093edbbc6f501ae5afb0f4637410de), this branch adds HIP and Triton support for compressed sparse attention and DSpark verification. The decode path combines KDA projections, rotary embedding with Hadamard and FP8 quantization, small-batch FP8 GEMMs, expert routing and sorting, and all-reduce with normalization and quantization.
 
-## Community and Sponsorship
+The measurements above come from the Batch 16 deployment before the shared-expert fallback update. The update restores the ninth expert before generic AITER execution when the custom sorter declines deferred work. It also masks padded rows. The original GPU checks reported 12 shared-expert cases across EP2 and EP4 with and without padding. The full benchmark has not been repeated after this fix.
 
-SGLang is hosted by [LMSYS](https://lmsys.org/about/), a non-profit open-source organization.
-
-- **Community discussions:** Join [Slack](https://slack.sglang.io/) for technical questions and development discussions.
-- **Events:** Find meetups, workshops, and office hours on [SGLang Events](https://www.sglang.io/events).
-- **Updates:** Follow [X](https://x.com/lmsysorg) and [LinkedIn](https://www.linkedin.com/company/sgl-project/) for project updates, and the [LMSYS Blog](https://lmsys.org/blog/) for release announcements and technical articles.
-- **Project resources:** Explore the [documentation](https://docs.sglang.io/), [Cookbook](https://cookbook.sglang.io/), [roadmap](https://roadmap.sglang.io/), [release notes](https://github.com/sgl-project/sglang/releases), [issue tracker](https://github.com/sgl-project/sglang/issues), and [contributor guide](https://docs.sglang.io/docs/developer_guide/contribution_guide).
-- **Contact Us:** For enterprise adoption and deployment, technical consulting, sponsorship, or partnership inquiries, please contact [sglang@lmsys.org](mailto:sglang@lmsys.org).
-- **Contributor sponsorship:** Long-term active SGLang contributors are eligible for coding agent sponsorship, including Cursor, Claude Code, or OpenAI Codex. To apply, email [sglang@lmsys.org](mailto:sglang@lmsys.org) with links to your key commits or pull requests.
-
-## Trusted by Industry and Research
-
-SGLang serves production workloads across AI labs, cloud platforms, enterprises, and universities.
-
-<img src="assets/adoption.png" alt="Organizations adopting SGLang" width="800">
-
-## Acknowledgment
-We learned the design and reused code from the following projects: [Guidance](https://github.com/guidance-ai/guidance), [vLLM](https://github.com/vllm-project/vllm), [LightLLM](https://github.com/ModelTC/lightllm), [FlashInfer](https://github.com/flashinfer-ai/flashinfer), [Outlines](https://github.com/outlines-dev/outlines), and [LMQL](https://github.com/eth-sri/lmql).
+The deployment passed targeted text, concurrency and image checks. A single retrieval request returned the correct code from the start of a 1,048,533-token prompt in 56.23 seconds. Broader accuracy, concurrent million-token requests and other GPU models remain unverified.
