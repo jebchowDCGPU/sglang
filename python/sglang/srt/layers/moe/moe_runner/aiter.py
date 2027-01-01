@@ -483,12 +483,113 @@ class AiterRunnerCore(MoeRunnerCore):
         if activation is None:
             activation = _aiter_activation(self.config)
 
+        _ssa = None
+        if is_gfx95:
+            from sglang.kernels.ops.gemm import ling_router_gfx950 as _lr
+            _ssa = _lr._SKIPPED_SHARED_APPEND
+            if _ssa is not None:
+                _lr._SKIPPED_SHARED_APPEND = None
+        _ssa_matches = (
+            _ssa is not None
+            and _ssa[0] == runner_input.topk_ids.data_ptr()
+            and runner_input.topk_ids.ndim == 2
+            and runner_input.topk_ids.shape[1] == 8
+        )
+        if (
+            is_gfx95
+            and quant_info.w13_weight.dtype == torch.float8_e4m3fn
+            and (quant_info.w13_weight.shape[0], quant_info.w13_weight.shape[1]) in ((129, 2560), (257, 1280))
+            and quant_info.w13_weight.shape[2] == 4096
+            and 1 <= runner_input.hidden_states.shape[0] <= 7
+            and (runner_input.topk_ids.shape[1] == 9 or _ssa_matches)
+            and (not _ssa_matches or (quant_info.expert_mask is not None and quant_info.expert_mask.shape == (513,)))
+            and quant_info.b13 is None
+            and quant_info.b2 is None
+            and not quant_info.doweight_stage1
+            and a1_scale is None
+            and quant_info.a2_scale is None
+            and not extra.get("deterministic")
+            and not extra.get("no_combine")
+            and runner_input.num_local_tokens is None
+            and extra.get("output") is None
+            and self.config.activation == "silu"
+        ):
+            from aiter import QuantType as _QT
+            from sglang.kernels.ops.gemm.ling_router_gfx950 import try_ling_sort9_zero_m16
+            from sglang.srt.runtime_context import get_parallel
+            _srt = try_ling_sort9_zero_m16(
+                runner_input.topk_ids,
+                runner_input.topk_weights,
+                quant_info.expert_mask,
+                int(quant_info.w13_weight.shape[0]),
+                get_parallel().moe_ep_rank,
+                4096,
+                shared_weight=_ssa[1] if _ssa_matches else None,
+                shared_global_id=_ssa[2] if _ssa_matches else 512,
+                num_token_non_padded=_ssa[3] if _ssa_matches else None,
+            )
+            if _srt is not None:
+                _si, _sw, _se, _nvi, _mo = _srt
+                from aiter import ck_moe_stage1 as _ck1, ck_moe_stage2 as _ck2
+                from aiter.ops.quant import dynamic_per_group_scaled_quant as _dpgq
+                _x = runner_input.hidden_states
+                _M, _K = _x.shape
+                _N = quant_info.w2_weight.shape[2]
+                _pq = _lr._PREQUANT_A1
+                _lr._PREQUANT_A1 = None
+                if _pq is not None and _pq[0].data_ptr() == _x.data_ptr():
+                    _a1 = _pq[1]
+                    _a1s = _pq[2] if _pq[2].shape == (_K // 128, _M) else _pq[2].T
+                else:
+                    _a1 = torch.empty((_M, _K), dtype=torch.float8_e4m3fn, device=_x.device)
+                    _a1s = torch.empty((_K // 128, _M), dtype=torch.float32, device=_x.device)
+                    _dpgq(_a1, _x, _a1s, 128, False)
+                _inter = torch.empty((_M, 9, _N), dtype=torch.bfloat16, device=_x.device)
+                _ck1(
+                    _a1, quant_info.w13_weight, quant_info.w2_weight,
+                    _si, _se, _nvi, _inter, 9, "",
+                    quant_info.w13_scale, _a1s, 16, None,
+                    int(_QT.per_1x128), int(activation), 1,
+                    True,   # non_temporal_load=True: faster cold-L2 across 68 rotating layers!
+                    None, True, float(quant_info.swiglu_limit or 0.0),
+                )
+                _a2 = torch.empty((_M * 9, _N), dtype=torch.float8_e4m3fn, device=_x.device)
+                _a2s = torch.empty((_M * 9, _N // 128), dtype=torch.float32, device=_x.device)
+                _dpgq(_a2, _inter.view(-1, _N), _a2s, 128, False)
+                _ck2(
+                    _a2.view(_M, 9, _N), quant_info.w13_weight, quant_info.w2_weight,
+                    _si, _se, _nvi, _mo, 9, "",
+                    quant_info.w2_scale, _a2s, 16, _sw,
+                    int(_QT.per_1x128), int(activation), 1,
+                    True,  # non_temporal_load=True: 1.0 us FASTER on stage2!
+                    None, True,
+                )
+                return AiterRunnerOutput(hidden_states=_mo)
+        _fb_topk_ids = runner_input.topk_ids
+        _fb_topk_weights = runner_input.topk_weights
+        if _ssa_matches:
+            # Guaranteed fallback: if topk.py deferred the shared-expert append
+            # and the custom sort did not execute, append it before fused_moe.
+            from sglang.kernels.ops.moe.fused_moe_triton_kernels import (
+                fused_append_shared_experts,
+            )
+            _fb_topk_ids, _fb_topk_weights = fused_append_shared_experts(
+                _fb_topk_ids,
+                _fb_topk_weights,
+                1,
+                _ssa[1],
+                _ssa[2],
+                num_token_non_padded=_ssa[3],
+            )
+            if _ssa[3] is not None:
+                from sglang.srt.layers.moe.topk import _zero_topk_weights_padded_region
+                _zero_topk_weights_padded_region(_fb_topk_weights, _ssa[3])
         output = fused_moe(
             hidden_states=runner_input.hidden_states,
             w1=quant_info.w13_weight,
             w2=quant_info.w2_weight,
-            topk_weight=runner_input.topk_weights,
-            topk_ids=runner_input.topk_ids,
+            topk_weight=_fb_topk_weights,
+            topk_ids=_fb_topk_ids,
             quant_type=_aiter_quant_type(runner_input.quant_type),
             activation=activation,
             w1_scale=quant_info.w13_scale,
