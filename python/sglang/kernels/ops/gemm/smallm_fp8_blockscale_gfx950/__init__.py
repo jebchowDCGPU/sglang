@@ -19,8 +19,12 @@ from sglang.srt.environ import envs
 _SRC = os.path.join(os.path.dirname(__file__), "smallm_fp8_blockscale_gemm.hip")
 # (N, K) -> (max M, N tiles/block, K steps/wave, waves), first match wins.
 SHAPES = {
+    (10240, 4096): ((16, 4, 8, 8), (32, 2, 4, 16)),
     (5120, 4096): ((32, 2, 4, 16),),
     (4608, 4096): ((32, 2, 4, 16),),
+    (4096, 4096): ((32, 2, 4, 16),),
+    (2112, 4096): ((16, 1, 4, 16),),
+    (4096, 2560): ((16, 1, 4, 10),),
     (4096, 2048): ((8, 1, 4, 8), (16, 1, 2, 16), (32, 1, 4, 8)),
     (2560, 4096): ((32, 1, 4, 16),),
     (4096, 1024): ((32, 1, 2, 8),),
@@ -40,8 +44,12 @@ class Args(ctypes.Structure):
 # on an input its producer already quantized (fused RMSNorm or SiLU-and-mul).
 # Measured on MI355X; re-measure when either GEMM or the shape table changes.
 _BEATS_PREQUANTIZED_MAX_M = {
-    (5120, 4096): 4,
+    (10240, 4096): 16,
+    (5120, 4096): 16,
+    (2112, 4096): 16,
+    (4096, 2560): 16,
     (4608, 4096): 4,
+    (4096, 4096): 16,
     (4096, 2048): 16,
     (2560, 4096): 12,
     (4096, 1024): 16,
@@ -89,7 +97,7 @@ def try_smallm_fp8_bs_linear(x, WQ, w_scale):
             _mod = False
             return None
         try:
-            _mod = build_gfx950_module(_SRC, "sglang_smallm_fp8_bs_")
+            _mod = build_gfx950_module(_SRC, "sglang_smallm_fp8_bs2_")
         except (OSError, subprocess.CalledProcessError, RuntimeError) as e:
             _mod = False
             logger.warning("smallm_fp8_bs disabled: %s", e)

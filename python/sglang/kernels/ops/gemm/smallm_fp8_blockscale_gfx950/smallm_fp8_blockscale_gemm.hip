@@ -113,3 +113,6 @@ SMALLM_FP8_BS(1, 1, 4, 16)  // K = 4096, N = 2560, M <= 16
 SMALLM_FP8_BS(2, 1, 4, 16)  // K = 4096, N = 2560, 17 <= M <= 32
 SMALLM_FP8_BS(1, 1, 2, 8)   // K = 1024, M <= 16
 SMALLM_FP8_BS(2, 1, 2, 8)   // K = 1024, 17 <= M <= 32
+
+SMALLM_FP8_BS(1, 4, 8, 8)   // K = 4096, N = 10240, M <= 16 (grid=160, 1 wave on MI355X)
+SMALLM_FP8_BS(1, 1, 4, 10)  // K = 2560, N = 4096, M <= 16 (dense down, grid=256!)
