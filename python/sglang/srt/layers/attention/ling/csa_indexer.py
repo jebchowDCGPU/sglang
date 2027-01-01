@@ -33,6 +33,11 @@ def _mqa_row_step(rows, blocks, device_index, *, prefill):
 
 
 def dense_mqa_logits(query, key, scale, weights, start, end):
+    if torch.version.hip is not None:
+        from sglang.srt.layers.attention.ling import csa_hip
+
+        return csa_hip.dense_mqa_logits(query, key, scale, weights, start, end)
+
     import deep_gemm
 
     if query.shape[1] < 32 and torch.cuda.get_device_capability(query.device)[0] == 9:
@@ -64,6 +69,16 @@ def _all_visible_indices(meta, width, chunk=slice(None)):
 
 
 def _select_blocks_into(logits, counts, visible, out, ratio, table, rows=None):
+    if torch.version.hip is not None:
+        from sglang.srt.layers.attention.ling import csa_hip
+
+        if rows is not None:
+            table = table[rows.long()]
+        csa_hip.select_pooled_tokens(
+            logits, counts, visible, out, ratio, table, page_size=64
+        )
+        return
+
     from sglang.kernels.ops.attention.dsv4.topk import topk_transform_kpool_ragged_v2
 
     if logits.data_ptr() % 16 or logits.stride(0) % 4:
@@ -106,6 +121,13 @@ class LingCSARotary(torch.nn.Module):
         self.input_layout = input_layout
 
     def forward(self, x, positions, *, query):
+        if torch.version.hip is not None and hasattr(self.rotary_emb, "cos_sin_cache"):
+            from sglang.srt.layers.attention.ling.csa_rotary_triton import try_ling_csa_rotary_fused
+            _out = try_ling_csa_rotary_fused(
+                x, positions, self.rotary_emb.cos_sin_cache, self.rotary_dim, self.input_layout
+            )
+            if _out is not None:
+                return _out
         rotary = x[..., : self.rotary_dim]
         if self.input_layout == "interleaved":
             rotary = rotary.unflatten(-1, (-1, 2)).transpose(-1, -2).flatten(-2)
@@ -178,7 +200,7 @@ class LingCSAIndexer(BaseFusedOp):
     def forward_native(self, *args, **kwargs):
         raise NotImplementedError("Ling CSA execution requires CUDA")
 
-    def store_completed_blocks(self, completed, buffer):
+    def store_completed_blocks(self, completed, buffer, pool=None):
         if not len(completed.raw_key):
             return
         # Native RMSNorm preserves FP32 weights with BF16 inputs.
@@ -186,10 +208,29 @@ class LingCSAIndexer(BaseFusedOp):
         if isinstance(norm, RMSNorm):
             norm = norm.forward_native
         key = norm(completed.raw_key)
-        key = self.rotary_emb(key, completed.rope_positions, query=False)
-        keys, scales = act_quant(rotate_activation(key), 128, self.scale_fmt)
+        _fq = None
+        if torch.version.hip is not None and hasattr(self.rotary_emb.rotary_emb, "cos_sin_cache"):
+            from sglang.srt.layers.attention.ling.csa_rotary_had_quant_triton import try_ling_csa_rotary_had_quant
+            _fq = try_ling_csa_rotary_had_quant(
+                key, completed.rope_positions, self.rotary_emb.rotary_emb,
+                self.rotary_emb.rotary_dim, self.rotary_emb.input_layout, self.scale_fmt,
+            )
+        if _fq is not None:
+            keys, scales = _fq
+        else:
+            key = self.rotary_emb(key, completed.rope_positions, query=False)
+            keys, scales = act_quant(rotate_activation(key), 128, self.scale_fmt)
         slots = completed.token_slots // self.config.compress_ratio
-        csa_ops.store_csa_index_keys(buffer, slots, keys, scales, completed.active_mask)
+        if torch.version.hip is not None:
+            from sglang.srt.layers.attention.ling import csa_hip
+
+            csa_hip.store_index_keys(
+                buffer, slots, keys, scales, completed.active_mask, pool
+            )
+        else:
+            csa_ops.store_csa_index_keys(
+                buffer, slots, keys, scales, completed.active_mask
+            )
 
     def forward_cuda(
         self, x, q_lora, positions, forward_batch, layer_id, return_indices=True
@@ -221,15 +262,27 @@ class LingCSAIndexer(BaseFusedOp):
             blocks = csa_ops.update_decode_pending(*args)
         else:
             blocks = csa_ops.update_extend_pending(*args)
-        self.store_completed_blocks(blocks, buffer)
+        self.store_completed_blocks(
+            blocks, buffer, pool=backend.token_to_kv_pool
+        )
         if not return_indices:
             return None
         paged = meta.is_decode or meta.verify_window
         if not paged and meta.max_seq_len <= c.token_budget:
             return _all_visible_indices(meta, c.index_width)
         q = self.wq_b(q_lora)[0].view(-1, c.index_n_heads, 128)
-        q = self.rotary_emb(q, positions, query=True)
-        query, scale = act_quant(rotate_activation(q), 128, self.scale_fmt)
+        _fq = None
+        if torch.version.hip is not None and hasattr(self.rotary_emb.rotary_emb, "cos_sin_cache"):
+            from sglang.srt.layers.attention.ling.csa_rotary_had_quant_triton import try_ling_csa_rotary_had_quant
+            _fq = try_ling_csa_rotary_had_quant(
+                q, positions, self.rotary_emb.rotary_emb,
+                self.rotary_emb.rotary_dim, self.rotary_emb.input_layout, self.scale_fmt,
+            )
+        if _fq is not None:
+            query, scale = _fq
+        else:
+            q = self.rotary_emb(q, positions, query=True)
+            query, scale = act_quant(rotate_activation(q), 128, self.scale_fmt)
         weights = logits_head_gate_graph(
             x, self.weights_proj.weight, c.index_n_heads**-0.5, 128**-0.5, scale
         ).squeeze(-1)
@@ -252,7 +305,16 @@ class LingCSAIndexer(BaseFusedOp):
                 out[lo:row] = _all_visible_indices(meta, out.size(1), slice(lo, row))
                 continue
             step = _mqa_row_step(length, blocks, query.device.index, prefill=True)
-            key, scale = csa_ops.gather_csa_index_keys(buffer, blocks, table[request])
+            if torch.version.hip is not None:
+                from sglang.srt.layers.attention.ling import csa_hip
+
+                key, scale = csa_hip.gather_index_keys(
+                    buffer, blocks, table[request]
+                )
+            else:
+                key, scale = csa_ops.gather_csa_index_keys(
+                    buffer, blocks, table[request]
+                )
             for start in range(lo, row, step):
                 chunk = slice(start, min(row, start + step))
                 visible = meta.visible_lengths[chunk]
@@ -267,8 +329,6 @@ class LingCSAIndexer(BaseFusedOp):
             del key, scale
 
     def _select_decode(self, query, weights, meta, buffer, out):
-        from sglang.kernels.ops.attention.ling.csa_mqa import ling_csa_paged_mqa_logits
-
         ratio, table = self.config.compress_ratio, meta.real_page_table
         rows, page_size = len(table), 64 // ratio
         blocks = table.size(1) * page_size
@@ -282,8 +342,17 @@ class LingCSAIndexer(BaseFusedOp):
             counts = (visible // ratio).clamp_max(blocks)
             pages = table[chunk]
             q, w = query[chunk], weights[chunk]
-            logits = ling_csa_paged_mqa_logits(
-                q, w, buffer, pages, counts, compressed_page_size=page_size
-            )
+            if torch.version.hip is not None:
+                from sglang.srt.layers.attention.ling import csa_hip
+
+                logits = csa_hip.paged_mqa_logits(q, w, buffer, pages, counts)
+            else:
+                from sglang.kernels.ops.attention.ling.csa_mqa import (
+                    ling_csa_paged_mqa_logits,
+                )
+
+                logits = ling_csa_paged_mqa_logits(
+                    q, w, buffer, pages, counts, compressed_page_size=page_size
+                )
             _select_blocks_into(logits, counts, visible, out[chunk], ratio, pages)
             del logits
