@@ -98,8 +98,11 @@ def fused_attn_input(
         not isinstance(owed, UnreducedOutput)
         # The kernel does not add it.
         or post_residual_addition is not None
-        # The kernel reduces over the MoE output's group.
-        or owed.group is not post_experts_reduction_group()
+        # Under EP2xTP2 with a2a=none, the MoE output still reduces over the full TP group.
+        or (
+            owed.group is not post_experts_reduction_group()
+            and not (_use_aiter and getattr(owed.group, "name", "") in ("TP", "ATTN_TP"))
+        )
     ):
         return None
     hidden_states = owed.partial
@@ -203,6 +206,24 @@ def fused_ffn_input(
         or flashinfer_ar_fusion_applies(hidden_states.shape[0])
     ):
         return None
+    if (
+        _use_aiter
+        and hidden_states.ndim == 2
+        and 1 <= hidden_states.shape[0] <= 7
+        and hidden_states.shape[1] == 4096
+        and hasattr(plan.norm, "forward_with_allreduce_fusion_quant_per_group")
+    ):
+        _qres = plan.norm.forward_with_allreduce_fusion_quant_per_group(
+            hidden_states,
+            residual,
+            use_attn_tp_group=use_attn_tp_group,
+            keep_bf16=True,
+        )
+        if _qres is not None:
+            (_bf16, _fp8, _sc), _res_out = _qres
+            import sglang.kernels.ops.gemm.ling_router_gfx950 as _lr
+            _lr._PREQUANT_A1 = (_bf16, _fp8, _sc)
+            return _bf16, _res_out
     return plan.norm.forward_with_allreduce_fusion(
         hidden_states, residual, use_attn_tp_group=use_attn_tp_group
     )
