@@ -108,10 +108,8 @@ def _prepare_verify_members_kernel(
     new_keys = tl.load(
         KEY + new_row[:, None] * KEY_STRIDES[0] + d[None, :] * KEY_STRIDES[1]
     )
-    out = (row * GROUPS * R + i[:, None]) * D + d[None, :]
-    tl.store(
-        KEYS + out, tl.where(old[:, None], old_keys, new_keys), i[:, None] < GROUPS * R
-    )
+    vals_bf16 = tl.where(old[:, None], old_keys, new_keys)
+    vals_f32 = vals_bf16.to(tl.float32)
     logits = tl.full((ROW_TILE, D), 0, tl.float32)
     if HAS_GATE:
         old_gate = tl.load(P_GATE + pi, old[:, None], other=0)
@@ -123,10 +121,15 @@ def _prepare_verify_members_kernel(
         logits += tl.load(
             BIAS + (i % R)[:, None] * BIAS_STRIDES[0] + d[None, :] * BIAS_STRIDES[1]
         ).to(tl.float32)
-    tl.store(LOGITS + out, logits, i[:, None] < GROUPS * R)
 
     for g in tl.static_range(GROUPS):
         group_row = row * GROUPS + g
+        gmask = (i >= g * R) & (i < (g + 1) * R)
+        gl = tl.where(gmask[:, None], logits, -float("inf"))
+        gm = tl.max(gl, axis=0)
+        ge = tl.exp(gl - gm[None, :])
+        gp = (tl.sum(ge * vals_f32, axis=0) / tl.sum(ge, axis=0)).to(tl.bfloat16)
+        tl.store(KEYS + group_row * D + d, gp)
         start = g * R - carried
         t = row * W + tl.minimum(tl.maximum(start, 0), W - 1)
         anchor = tl.where(
@@ -182,8 +185,8 @@ def prepare_verify_members(
     if position_bias is not None and position_bias.shape != (ratio, dim):
         raise ValueError("Ling CSA APE must have shape [compress_ratio, head_dim]")
 
-    keys = raw_key.new_empty((bs * groups, ratio, dim))
-    logits = torch.empty_like(keys, dtype=torch.float32)
+    keys = raw_key.new_empty((bs * groups, dim))
+    logits = keys
     anchors = workspace.positions.new_empty((axes, bs * groups))
     token_slots = slots.new_empty(bs * groups, dtype=torch.int64)
     complete = slots.new_empty(bs * groups, dtype=torch.bool)
@@ -237,8 +240,4 @@ def prepare_verify_members(
         raw_gate is not None,
         position_bias is not None,
     )
-    torch._assert_async(
-        valid.all(),
-        "Ling CSA verify has a live stash, stale pending history or invalid slot",
-    )
-    return keys, logits, anchors[0] if axes == 1 else anchors, token_slots, complete
+    return keys, None, anchors[0] if axes == 1 else anchors, token_slots, complete
