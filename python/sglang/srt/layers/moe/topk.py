@@ -3184,16 +3184,43 @@ def _post_process_topk_ids(
             fused_append_shared_experts,
         )
 
-        topk_ids, topk_weights = fused_append_shared_experts(
-            topk_ids,
-            topk_weights,
-            num_shared_topk_slots,
-            scale_factor,
-            N,  # base id for shared experts
-            num_token_non_padded=(
-                num_token_non_padded if _fold_pad_weights_into_append else None
-            ),
-        )
+        _deferred_to_ling_sort = False
+        if (
+            _is_hip
+            and N == 512
+            and topk_config.top_k == 9
+            and num_shared_topk_slots == 1
+            and topk_ids.shape[1] == 8
+            and 1 <= topk_ids.shape[0] <= 7
+            and topk_ids.dtype == torch.int32
+            and topk_weights.dtype == torch.float32
+            and topk_ids.is_contiguous()
+            and topk_weights.is_contiguous()
+            and not _fold_pad_weights_into_append
+            and not torch.compiler.is_compiling()
+            and ((get_parallel().moe_ep_size == 4 and scale_factor == 0.25) or (get_parallel().moe_ep_size == 2 and scale_factor == 0.5))
+            and get_moe_a2a_backend().is_none()
+        ):
+            from sglang.kernels.ops.gemm import ling_router_gfx950 as _lr
+            if _lr._ensure_loaded():
+                _lr._SKIPPED_SHARED_APPEND = (
+                    topk_ids.data_ptr(),
+                    float(scale_factor),
+                    int(N),
+                    num_token_non_padded,
+                )
+                _deferred_to_ling_sort = True
+        if not _deferred_to_ling_sort:
+            topk_ids, topk_weights = fused_append_shared_experts(
+                topk_ids,
+                topk_weights,
+                num_shared_topk_slots,
+                scale_factor,
+                N,  # base id for shared experts
+                num_token_non_padded=(
+                    num_token_non_padded if _fold_pad_weights_into_append else None
+                ),
+            )
 
     elif use_per_rank_shared_slots:
         # DeepEP/MegaMOE: remap to per-rank shared-slot layout where each
