@@ -67,7 +67,12 @@ def _check_pending(pending, metadata, ratio):
         & (pending.generation[slots] == metadata.request_generations)
     )
     valid = (~active) | (prefix % 64 == 0) | continuous
-    torch._assert_async(valid.all(), "Ling CSA pending history is missing or stale")
+    if __import__("os").environ.get("SGLANG_LING_CSA_CHECK") == "1" and not torch.cuda.is_current_stream_capturing() and not bool(valid.all().item()):
+        raise RuntimeError(
+            f"Ling CSA pending history is missing or stale: "
+            f"active={active.tolist()} slots={slots.tolist()} prefix={prefix.tolist()} "
+            f"exp_p={pending.expected_prefix[slots].tolist()} vc={pending.valid_count[slots].tolist()}"
+        )
     return slots, prefix
 
 

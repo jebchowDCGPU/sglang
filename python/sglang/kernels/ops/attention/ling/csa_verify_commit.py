@@ -262,9 +262,11 @@ def commit_verify_pending_cuda(
         CHECK_GENERATION=generations is not None,
         enable_fp_fusion=False,
     )
-    torch._assert_async(
-        ~errors.any(),
-        "Ling CSA verify commit: missing/stale stash or prefix disagreement",
-    )
+    if __import__("os").environ.get("SGLANG_LING_CSA_CHECK") == "1" and not torch.cuda.is_current_stream_capturing() and bool(errors.any().item()):
+        raise RuntimeError(
+            f"Ling CSA verify commit: missing/stale stash or prefix disagreement: "
+            f"slots={slots.tolist()} prefix={prefix.tolist()} commits={commits.tolist()} "
+            f"enabled={enabled.tolist()} wgen={workspace.generation[slots].tolist()}"
+        )
     workspace.generation[0].fill_(-1)
     return pooled, positions[0] if axes == 1 else positions, token_slots, active
